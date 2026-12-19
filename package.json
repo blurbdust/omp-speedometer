@@ -1,0 +1,33 @@
+{
+	"name": "omp-speedometer",
+	"version": "0.1.0",
+	"description": "Live TTFT and tok/s for omp (Oh My Pi) in the status bar",
+	"type": "module",
+	"license": "MIT",
+	"files": ["src", "README.md"],
+	"scripts": {
+		"test": "bun test"
+	},
+	"omp": {
+		"name": "speedometer",
+		"description": "Live TTFT, streaming tok/s and decode tok/s in the status bar; /tps for history",
+		"extensions": ["./src/index.ts"],
+		"settings": {
+			"windowMs": { "type": "number", "default": 2000, "min": 250, "max": 60000, "description": "Sliding window for the live tok/s rate (ms)" },
+			"minWindowMs": { "type": "number", "default": 750, "min": 0, "max": 60000, "description": "Time after the first token before a live rate is shown (ms)" },
+			"minDecodeMs": { "type": "number", "default": 250, "min": 0, "description": "Decode tok/s shows -- when generation took less than this (ms)" },
+			"minDecodeTokens": { "type": "number", "default": 10, "min": 0, "description": "Decode tok/s shows -- below this many output tokens" },
+			"colors": { "type": "boolean", "default": true, "description": "Colour tok/s by tier using theme colours" },
+			"tierHigh": { "type": "number", "default": 50, "min": 0, "description": "tok/s above this uses the success colour" },
+			"tierLow": { "type": "number", "default": 10, "min": 0, "description": "tok/s below this uses the error colour" },
+			"showTtft": { "type": "boolean", "default": true, "description": "Show time to first token" },
+			"showLiveRate": { "type": "boolean", "default": true, "description": "Show the live streaming rate" },
+			"showDecode": { "type": "boolean", "default": true, "description": "Show final decode tok/s" },
+			"refreshMs": { "type": "number", "default": 100, "min": 50, "max": 5000, "description": "Redraw interval while a request is in flight (ms)" },
+			"historySize": { "type": "number", "default": 50, "min": 1, "max": 1000, "description": "Responses kept for /tps" },
+			"roundSummary": { "type": "boolean", "default": true, "description": "When a multi-request round (one prompt, a tool loop) ends, show its averages (⌀)" },
+			"placement": { "type": "enum", "values": ["inline", "row"], "default": "inline", "description": "inline: inside the status bar after the $ cost (runtime-only status-line override); row: own row under the status bar" },
+			"estimator": { "type": "enum", "values": ["auto", "chars"], "default": "auto", "description": "auto: omp's tokenizer for the final fallback estimate when loadable; chars: chars/4 everywhere" }
+		}
+	}
+}
