@@ -8,6 +8,13 @@ export type DeltaKind = "text" | "thinking" | "toolcall";
 export type Outcome = "ok" | "aborted" | "error";
 export type TokenSource = "provider" | "estimate";
 
+export type KindRates = Record<DeltaKind, number | null>;
+export type KindTimes = Record<DeltaKind, number | null>;
+export type KindTotals = Record<DeltaKind, number>;
+
+const emptyKindTimes = (): KindTimes => ({ text: null, thinking: null, toolcall: null });
+const emptyKindTotals = (): KindTotals => ({ text: 0, thinking: 0, toolcall: 0 });
+
 /**
  * Sliding-window token rate measured over elapsed wall time.
  *
@@ -86,6 +93,12 @@ export interface FinalInfo {
 	usageOutput?: number;
 	/** Provider-reported reasoning subset of `usageOutput`, when known. */
 	reasoningTokens?: number;
+	/** Provider-reported uncached prompt input tokens. */
+	inputTokens?: number;
+	/** Provider-reported prompt tokens served from cache. */
+	cacheReadTokens?: number;
+	/** Provider-reported prompt tokens written to cache. */
+	cacheWriteTokens?: number;
 	/** Estimate over the finished message content (used when usage is missing). */
 	contentEstimate?: number;
 	outcome: Outcome;
@@ -93,15 +106,25 @@ export interface FinalInfo {
 
 export interface RequestResult {
 	ttftMs: number | null;
+	/** First-token latency per stream kind. */
+	ttftByKind: KindTimes;
 	genMs: number | null;
 	outputTokens: number;
 	tokenSource: TokenSource;
 	/** Estimated tokens observed in streamed deltas (always available). */
 	streamedEstimate: number;
+	/** Estimated streamed tokens per kind. */
+	streamedByKind: KindTotals;
+	/** Kind of the first delta, if any. */
+	firstKind: DeltaKind | null;
 	decodeTps: number | null;
 	outcome: Outcome;
 	/** True when content arrived in one go (no streamed deltas). */
 	allAtOnce: boolean;
+	/** Provider-reported prompt token counts when available. */
+	inputTokens: number | null;
+	cacheReadTokens: number | null;
+	cacheWriteTokens: number | null;
 }
 
 /** Timestamps + counters for one provider request. */
@@ -112,20 +135,37 @@ export class RequestMeter {
 	estTokens = 0;
 	sawThinking = false;
 	deltaCount = 0;
+	firstKind: DeltaKind | null = null;
+	lastDeltaAt: number | null = null;
+	tFirstByKind: KindTimes = emptyKindTimes();
+	estByKind: KindTotals = emptyKindTotals();
 	readonly rolling: RollingRate;
+	#kindRolling: Record<DeltaKind, RollingRate>;
 
 	constructor(tReq: number, windowMs: number, minWindowMs: number) {
 		this.tReq = tReq;
 		this.rolling = new RollingRate(windowMs, minWindowMs);
+		this.#kindRolling = {
+			text: new RollingRate(windowMs, minWindowMs),
+			thinking: new RollingRate(windowMs, minWindowMs),
+			toolcall: new RollingRate(windowMs, minWindowMs),
+		};
 	}
 
 	delta(t: number, tokens: number, kind: DeltaKind): void {
-		if (this.tFirst === null) this.tFirst = t;
+		this.lastDeltaAt = t;
+		if (this.tFirst === null) {
+			this.tFirst = t;
+			this.firstKind = kind;
+		}
+		if (this.tFirstByKind[kind] === null) this.tFirstByKind[kind] = t;
 		this.deltaCount++;
 		if (kind === "thinking") this.sawThinking = true;
 		if (tokens > 0) {
 			this.estTokens += tokens;
+			this.estByKind[kind] += tokens;
 			this.rolling.add(t, tokens);
+			this.#kindRolling[kind].add(t, tokens);
 		}
 	}
 
@@ -133,8 +173,28 @@ export class RequestMeter {
 		return this.tFirst === null ? null : Math.max(0, this.tFirst - this.tReq);
 	}
 
+	ttftMsForKind(kind: DeltaKind): number | null {
+		const t = this.tFirstByKind[kind];
+		return t === null ? null : Math.max(0, t - this.tReq);
+	}
+
 	liveRate(now: number): number | null {
 		return this.rolling.rate(now, this.tFirst);
+	}
+
+	/** Per-kind rates share the overall window start, so they add up to the live rate. */
+	liveKind(now: number): KindRates {
+		const tFirst = this.tFirst;
+		return {
+			text: this.#kindRolling.text.rate(now, tFirst),
+			thinking: this.#kindRolling.thinking.rate(now, tFirst),
+			toolcall: this.#kindRolling.toolcall.rate(now, tFirst),
+		};
+	}
+
+	/** Time since the most recent delta; null before the first delta. */
+	stalledMs(now: number): number | null {
+		return this.lastDeltaAt === null ? null : Math.max(0, now - this.lastDeltaAt);
 	}
 
 	markEnd(t: number): void {
@@ -172,15 +232,28 @@ export class RequestMeter {
 
 		const genMs = tFirst === null ? null : tEnd - tFirst;
 		const decodeTps = genMs === null || allAtOnce ? null : computeDecode(outputTokens, genMs, th);
+		const ttftByKind = emptyKindTimes();
+		if (!allAtOnce) {
+			for (const kind of ["text", "thinking", "toolcall"] as const) {
+				const t = this.tFirstByKind[kind];
+				if (t !== null) ttftByKind[kind] = Math.max(0, Math.min(t, tEnd) - this.tReq);
+			}
+		}
 		return {
 			ttftMs: tFirst === null ? null : Math.max(0, tFirst - this.tReq),
+			ttftByKind,
 			genMs,
 			outputTokens,
 			tokenSource,
 			streamedEstimate: this.estTokens,
+			streamedByKind: { ...this.estByKind },
+			firstKind: allAtOnce ? null : this.firstKind,
 			decodeTps,
 			outcome: info.outcome,
 			allAtOnce,
+			inputTokens: info.inputTokens ?? null,
+			cacheReadTokens: info.cacheReadTokens ?? null,
+			cacheWriteTokens: info.cacheWriteTokens ?? null,
 		};
 	}
 }

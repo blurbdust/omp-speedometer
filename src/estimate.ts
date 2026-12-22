@@ -15,6 +15,50 @@ export type TokenEstimator = (text: string) => number;
 /** ~4 characters per token; fractional on purpose (sums stay unbiased). */
 export const charsPer4: TokenEstimator = text => text.length / 4;
 
+/**
+ * Learns how far the cheap chars/4 stream estimate is from provider-reported
+ * output, keyed by provider + model. Factors are clamped and updated with a
+ * slow EWMA so one odd response cannot blow up the live rate.
+ */
+export class TokenCalibrator {
+	#factors = new Map<string, { factor: number; samples: number }>();
+
+	#key(model: string | undefined, provider: string | undefined): string {
+		return `${provider ?? "?"}\u0000${model ?? "?"}`;
+	}
+
+	factor(model: string | undefined, provider: string | undefined): number {
+		return this.#factors.get(this.#key(model, provider))?.factor ?? 1;
+	}
+
+	observe(
+		model: string | undefined,
+		provider: string | undefined,
+		calibratedEstimate: number,
+		providerOutput: number,
+	): void {
+		if (!(calibratedEstimate >= 10) || !(providerOutput > 0)) return;
+		const ratio = providerOutput / calibratedEstimate;
+		if (!Number.isFinite(ratio)) return;
+		const key = this.#key(model, provider);
+		const prev = this.#factors.get(key);
+		const base = prev?.factor ?? 1;
+		const desired = Math.min(4, Math.max(0.25, ratio * base));
+		if (!prev) {
+			this.#factors.set(key, { factor: desired, samples: 1 });
+			return;
+		}
+		this.#factors.set(key, {
+			factor: prev.factor + (desired - prev.factor) * 0.25,
+			samples: prev.samples + 1,
+		});
+	}
+
+	reset(): void {
+		this.#factors.clear();
+	}
+}
+
 export interface Estimators {
 	/** Applied to each streamed delta. */
 	delta: TokenEstimator;

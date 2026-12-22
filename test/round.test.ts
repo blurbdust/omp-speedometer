@@ -35,13 +35,19 @@ function setup(over: Partial<SpeedConfig> = {}) {
 
 const res = (over: Partial<RequestResult>): RequestResult => ({
 	ttftMs: 500,
+	ttftByKind: { text: 500, thinking: null, toolcall: null },
 	genMs: 1000,
 	outputTokens: 50,
 	tokenSource: "provider",
 	streamedEstimate: 50,
+	streamedByKind: { text: 50, thinking: 0, toolcall: 0 },
+	firstKind: "text",
 	decodeTps: 50,
 	outcome: "ok",
 	allAtOnce: false,
+	inputTokens: null,
+	cacheReadTokens: null,
+	cacheWriteTokens: null,
 	...over,
 });
 
@@ -86,7 +92,7 @@ describe("round display", () => {
 		const v = s.tracker.view();
 		expect(v).toMatchObject({ phase: "done", ttftAveraged: true, decodeAveraged: true, ttftMs: 600 });
 		if (v.phase === "done") expect(v.decodeTps!).toBeCloseTo(604 / 10.1, 5);
-		expect(renderStatus(v, s.cfg)).toBe("TTFT ⌀600ms · decode ⌀60 tok/s");
+		expect(renderStatus(v, s.cfg)).toBe("TTFT ⌀600ms · decode ⌀60 tok/s · out 604 · gen 10.1s · #2/2");
 	});
 
 	test("single-request round is shown as-is", () => {
@@ -94,7 +100,7 @@ describe("round display", () => {
 		s.tracker.agentStart();
 		s.request(0, 400, 10_000, 600, 1);
 		s.tracker.agentEnd();
-		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 400ms · decode 60 tok/s");
+		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 400ms · decode 60 tok/s · out 600 · gen 10.0s");
 	});
 
 	test("mid-round: a measurable last request is shown as-is", () => {
@@ -102,7 +108,7 @@ describe("round display", () => {
 		s.tracker.agentStart();
 		s.request(0, 400, 10_000, 600, 1);
 		s.request(20_000, 300, 5000, 200, 2);
-		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 300ms · decode 40 tok/s");
+		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 300ms · decode 40 tok/s · out 200 · gen 5.0s · #2");
 	});
 
 	test("roundSummary=false keeps per-request behaviour", () => {
@@ -111,7 +117,7 @@ describe("round display", () => {
 		s.request(0, 400, 10_000, 600, 1);
 		s.request(20_000, 800, 100, 4, 2);
 		s.tracker.agentEnd();
-		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 800ms · decode --");
+		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 800ms · decode -- · out 4 · gen 100ms · #2");
 	});
 
 	test("next round starts fresh", () => {
@@ -124,7 +130,7 @@ describe("round display", () => {
 		expect(s.tracker.round.requests).toBe(0);
 		s.request(50_000, 100, 1000, 30, 3);
 		s.tracker.agentEnd();
-		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 100ms · decode 30 tok/s");
+		expect(renderStatus(s.tracker.view(), s.cfg)).toBe("TTFT 100ms · decode 30 tok/s · out 30 · gen 1.0s");
 	});
 
 	test("missed agent_start: a request after a finished round opens a new one", () => {

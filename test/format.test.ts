@@ -111,15 +111,22 @@ describe("estimation", () => {
 describe("history + report", () => {
 	const rec = (i: number, over: Partial<HistoryRecord> = {}): HistoryRecord => ({
 		model: `model-${i}`,
+		provider: "p",
 		at: 0,
 		ttftMs: 800,
+		ttftByKind: { text: 800, thinking: null, toolcall: null },
 		genMs: 10_000,
 		outputTokens: 580,
 		tokenSource: "provider",
 		streamedEstimate: 560,
+		streamedByKind: { text: 560, thinking: 0, toolcall: 0 },
+		firstKind: "text",
 		decodeTps: 58,
 		outcome: "ok",
 		allAtOnce: false,
+		inputTokens: null,
+		cacheReadTokens: null,
+		cacheWriteTokens: null,
 		...over,
 	});
 

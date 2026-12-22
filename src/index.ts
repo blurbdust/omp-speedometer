@@ -4,14 +4,30 @@
  * This file is the only one that talks to omp. Measurement lives in meter.ts and
  * tracker.ts, text in format.ts, so the math is testable without the TUI.
  */
+import { randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { getSharedHub, type AggregateRole, type AgentHistoryRecord } from "./aggregate";
 import { DEFAULT_CONFIG, normalizeConfig, PACKAGE_NAME, type SpeedConfig } from "./config";
 import { CHAR_ESTIMATORS, type Estimators, loadEstimators } from "./estimate";
-import { type Paint, type PaintColor, renderStatus } from "./format";
-import { formatReport, History } from "./history";
+import { type Paint, type PaintColor, renderStatus, type TierThresholds } from "./format";
+import {
+	formatAgentReport,
+	formatCsvReport,
+	formatJsonReport,
+	formatKindsReport,
+	formatModelReport,
+	formatReport,
+	formatRoundReport,
+	History,
+	parseHistoryJsonl,
+	RoundHistory,
+	serializeHistoryRecord,
+	type HistoryRecord,
+} from "./history";
 import { computeInlineLayout, FALLBACK_DEFAULT_PRESET, type PresetDef } from "./placement";
 import { SpeedTracker } from "./tracker";
 
@@ -23,6 +39,20 @@ const MESSAGE_TYPE = "omp-speedometer.report";
 type Timer = unknown;
 
 let settingsSource = "defaults";
+
+function agentRole(ctx: ExtensionContext | undefined): AggregateRole | null {
+	if (!ctx || !("agent" in ctx)) return "main";
+	const agent = ctx.agent;
+	if (!agent || typeof agent !== "object" || !("kind" in agent) || typeof agent.kind !== "string") return "main";
+	if (agent.kind === "main") return "main";
+	if (agent.kind === "sub" || agent.kind === "subagent") return "subagent";
+	return null;
+}
+
+function historyFile(): string {
+	const root = process.env.PI_CONFIG_DIR || path.join(os.homedir(), ".omp");
+	return path.join(root, "speedometer-history.jsonl");
+}
 
 /** Plugin settings, merged global + project, the way omp's own plugin loader does it. */
 async function loadRawSettings(cwd: string): Promise<Record<string, unknown>> {
@@ -156,10 +186,17 @@ export default function speedometer(pi: ExtensionAPI): void {
 	let cfg: SpeedConfig = { ...DEFAULT_CONFIG };
 	let estimators: Estimators = CHAR_ESTIMATORS;
 	const history = new History(cfg.historySize);
+	const rounds = new RoundHistory(cfg.historySize);
+	let persisted = new History(cfg.persistHistorySize);
+	let persistLoaded = false;
 	let ticker: Timer | null = null;
 	let pendingRender: Timer | null = null;
 	let lastRender = 0;
 	let lastCtx: ExtensionContext | null = null;
+	const hub = getSharedHub();
+	const bindingId = randomUUID();
+	let bindingRole: AggregateRole = "main";
+	let removeHubListener: (() => void) | null = null;
 
 	const tracker = new SpeedTracker({
 		now: () => performance.now(),
@@ -168,7 +205,13 @@ export default function speedometer(pi: ExtensionAPI): void {
 		estimators: () => estimators,
 		onRecord: rec => {
 			history.push(rec);
+			appendPersisted(rec);
+			hub.addRecord(rec, bindingRole, bindingId);
 			debug("record", rec);
+		},
+		onRoundRecord: rec => {
+			rounds.push(rec);
+			debug("round_record", rec);
 		},
 	});
 
@@ -187,22 +230,17 @@ export default function speedometer(pi: ExtensionAPI): void {
 		}
 	};
 
-	/** Only the main agent's requests are measured; subagents and the advisor are ignored. */
-	const isMain = (ctx: ExtensionContext | undefined): boolean => {
-		const kind = (ctx as { agent?: { kind?: string } } | undefined)?.agent?.kind;
-		return kind === undefined || kind === "main";
-	};
-
-	/**
-	 * Wrap a handler: never throw into omp, never return a value (a value from
-	 * before_provider_request would replace the request payload).
-	 */
+	/** Main and subagent requests are measured; the advisor is still ignored. */
 	const safe =
 		<E>(where: string, fn: (event: E, ctx: ExtensionContext) => void) =>
 		(event: E, ctx: ExtensionContext): undefined => {
 			try {
-				if (DEBUG_FILE && where !== "message_update") debug(where, { main: isMain(ctx), phase: tracker.phase });
-				if (isMain(ctx)) fn(event, ctx);
+				const role = agentRole(ctx);
+				if (DEBUG_FILE && where !== "message_update") debug(where, { role, phase: tracker.phase });
+				if (role) {
+					bindingRole = role;
+					fn(event, ctx);
+				}
 			} catch (err) {
 				log(where, err);
 			}
@@ -250,7 +288,19 @@ export default function speedometer(pi: ExtensionAPI): void {
 				return text;
 			}
 		};
-		ctx.ui.setStatus(STATUS_KEY, renderStatus(tracker.view(), cfg, paint));
+		const view = tracker.view();
+		let thresholds: TierThresholds | undefined;
+		if (cfg.adaptiveTiers && "model" in view && view.model) {
+			const base = history.baseline(view.model, view.provider);
+			if (base !== null) thresholds = { tierHigh: base * 1.25, tierLow: Math.max(0, base * 0.75) };
+		}
+		const aggregate = cfg.showAggregate ? hub.view(performance.now(), cfg) : undefined;
+		const columns = process.stdout.columns;
+		const compactBudget =
+			placementState.startsWith("inline") && columns && columns < 220 ? Math.max(8, columns - 110) : undefined;
+		const statusText = renderStatus(view, cfg, paint, { thresholds, aggregate, compactBudget });
+		if (DEBUG_FILE) debug("render", { phase: view.phase, status: statusText, columns, compactBudget });
+		ctx.ui.setStatus(STATUS_KEY, statusText);
 	};
 
 	/** Throttled redraw: at most one per refreshMs; `force` for phase changes. */
@@ -277,14 +327,16 @@ export default function speedometer(pi: ExtensionAPI): void {
 		);
 	};
 
+	const shouldTick = () => tracker.active || hub.hasStreaming();
+
 	/** Keep redrawing while time-dependent values (waiting time, decaying rate) change. */
 	const syncTicker = (ctx: ExtensionContext) => {
-		if (tracker.active && ticker === null && ctx.hasUI) {
+		if (shouldTick() && ticker === null && ctx.hasUI) {
 			ticker = setTimer(
 				ctx,
 				() => {
 					render(ctx);
-					if (!tracker.active) {
+					if (!shouldTick()) {
 						clearTimer(ctx, ticker);
 						ticker = null;
 					}
@@ -292,19 +344,77 @@ export default function speedometer(pi: ExtensionAPI): void {
 				cfg.refreshMs,
 				true,
 			);
-		} else if (!tracker.active && ticker !== null) {
+		} else if (!shouldTick() && ticker !== null) {
 			clearTimer(ctx, ticker);
 			ticker = null;
 		}
 	};
+
+	const syncStream = (): void => {
+		const meter = tracker.currentMeter;
+		if (meter) hub.setStream(bindingId, bindingRole, meter);
+		else hub.removeStream(bindingId);
+	};
+
+	const appendPersisted = (rec: HistoryRecord): void => {
+		if (!cfg.persistHistory) return;
+		persisted.push(rec);
+		const file = historyFile();
+		try {
+			fsSync.mkdirSync(path.dirname(file), { recursive: true });
+			fsSync.appendFileSync(file, serializeHistoryRecord(rec), "utf8");
+		} catch (err) {
+			log("persist", err);
+		}
+	};
+
+	const loadPersistedHistory = async (): Promise<void> => {
+		const cap = cfg.persistHistorySize;
+		const next = new History(cap);
+		try {
+			const parsed = parseHistoryJsonl(await fs.readFile(historyFile(), "utf8"));
+			for (const rec of parsed.slice(-cap)) next.push(rec);
+			if (parsed.length > cap) {
+				const compact = parsed.slice(-cap).map(serializeHistoryRecord).join("");
+				await fs.writeFile(historyFile(), compact, "utf8");
+			}
+		} catch (err) {
+			const code = err && typeof err === "object" && "code" in err && typeof err.code === "string" ? err.code : undefined;
+			if (code !== "ENOENT") log("persist load", err);
+		}
+		persisted = next;
+		persistLoaded = true;
+	};
+
+	const clearPersisted = async (): Promise<void> => {
+		persisted.clear();
+		persistLoaded = true;
+		const file = historyFile();
+		try {
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			await fs.writeFile(file, "", "utf8");
+		} catch (err) {
+			log("persist clear", err);
+		}
+	};
+
+	removeHubListener = hub.addListener(() => {
+		if (!lastCtx) return;
+		syncTicker(lastCtx);
+		requestRender(lastCtx, false);
+	});
 
 	const resetAll = (ctx: ExtensionContext) => {
 		clearTimer(ctx, ticker);
 		clearTimer(ctx, pendingRender);
 		ticker = null;
 		pendingRender = null;
+		lastCtx = ctx;
 		tracker.reset();
 		history.clear();
+		rounds.clear();
+		hub.removeStream(bindingId);
+		if (bindingRole === "main") hub.clearStats();
 		if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
 	};
 
@@ -332,11 +442,21 @@ export default function speedometer(pi: ExtensionAPI): void {
 
 	const reloadConfig = async (ctx: ExtensionContext): Promise<void> => {
 		try {
-			cfg = normalizeConfig(await loadRawSettings(ctx.cwd));
+			const rawSettings = await loadRawSettings(ctx.cwd);
+			debug("raw_settings", rawSettings);
+			cfg = normalizeConfig(rawSettings);
 			history.setCap(cfg.historySize);
+			rounds.setCap(cfg.historySize);
 			await syncPlacement(ctx);
 			estimators = await loadEstimators(cfg.estimator);
-			debug("config", { cfg, finalEstimator: estimators.finalName, settingsSource, placementState });
+			await loadPersistedHistory();
+			debug("config", {
+				cfg,
+				finalEstimator: estimators.finalName,
+				settingsSource,
+				placementState,
+				persisted: persisted.size,
+			});
 		} catch (err) {
 			log("config", err);
 		}
@@ -348,7 +468,16 @@ export default function speedometer(pi: ExtensionAPI): void {
 		provider?: string;
 		timestamp?: number;
 		stopReason?: string;
-		usage?: { output?: number; reasoningTokens?: number };
+		usage?: {
+			output?: number;
+			reasoningTokens?: number;
+			input?: number;
+			cacheRead?: number;
+			cacheWrite?: number;
+			inputTokens?: number;
+			cacheReadTokens?: number;
+			cacheWriteTokens?: number;
+		};
 		content?: unknown;
 	};
 	const ref = (m: AnyMsg) => ({ model: m.model, provider: m.provider, timestamp: m.timestamp });
@@ -363,7 +492,10 @@ export default function speedometer(pi: ExtensionAPI): void {
 	);
 	pi.on(
 		"session_switch",
-		safe("session_switch", (_e, ctx) => resetAll(ctx)),
+		safe("session_switch", (_e, ctx) => {
+			resetAll(ctx);
+			void reloadConfig(ctx);
+		}),
 	);
 	pi.on(
 		"session_shutdown",
@@ -372,6 +504,9 @@ export default function speedometer(pi: ExtensionAPI): void {
 			clearTimer(ctx, pendingRender);
 			ticker = null;
 			pendingRender = null;
+			hub.removeStream(bindingId);
+			removeHubListener?.();
+			removeHubListener = null;
 		}),
 	);
 
@@ -387,6 +522,7 @@ export default function speedometer(pi: ExtensionAPI): void {
 			}
 			const model = ctx.model as { id?: string; provider?: string } | undefined;
 			tracker.providerRequest({ model: model?.id, provider: model?.provider }, active);
+			syncStream();
 			if (active) {
 				requestRender(ctx, true);
 				syncTicker(ctx);
@@ -399,6 +535,7 @@ export default function speedometer(pi: ExtensionAPI): void {
 		safe<{ message: AnyMsg }>("message_start", (e, ctx) => {
 			if (e.message?.role !== "assistant") return;
 			tracker.assistantStart(ref(e.message));
+			syncStream();
 			requestRender(ctx, true);
 			syncTicker(ctx);
 		}),
@@ -414,7 +551,9 @@ export default function speedometer(pi: ExtensionAPI): void {
 			switch (ev.type) {
 				case "start": // provider retried inside the same message: new attempt
 					tracker.assistantStart(ref(e.message));
+					syncStream();
 					requestRender(ctx, true);
+					syncTicker(ctx);
 					return;
 				case "text_delta":
 					tracker.delta("text", ev.delta ?? "", ref(e.message));
@@ -428,6 +567,7 @@ export default function speedometer(pi: ExtensionAPI): void {
 				default:
 					return;
 			}
+			syncStream();
 			requestRender(ctx, !hadFirst); // force the redraw that reveals TTFT
 			syncTicker(ctx);
 		}),
@@ -440,6 +580,7 @@ export default function speedometer(pi: ExtensionAPI): void {
 			const m = e.message as AnyMsg & { ttft?: number; duration?: number };
 			debug("assistant_end", { providerTtft: m.ttft, duration: m.duration, usage: m.usage, stopReason: m.stopReason });
 			tracker.assistantEnd({ ...ref(e.message), stopReason: e.message.stopReason, usage: e.message.usage, content: e.message.content });
+			syncStream();
 			// omp delivers message_update to extensions through an async queue but
 			// message_end directly, so a few deltas may still be in flight. Finalize on
 			// the next macrotask so they are counted.
@@ -447,6 +588,7 @@ export default function speedometer(pi: ExtensionAPI): void {
 				ctx,
 				() => {
 					tracker.finalizePending();
+					syncStream();
 					requestRender(ctx, true);
 					syncTicker(ctx);
 				},
@@ -458,13 +600,17 @@ export default function speedometer(pi: ExtensionAPI): void {
 
 	pi.on(
 		"agent_start",
-		safe("agent_start", () => tracker.agentStart()),
+		safe("agent_start", () => {
+			tracker.agentStart();
+			syncStream();
+		}),
 	);
 
 	pi.on(
 		"agent_end",
 		safe("agent_end", (_e, ctx) => {
 			tracker.agentEnd();
+			syncStream();
 			debug("round_view", tracker.view());
 			requestRender(ctx, true);
 			syncTicker(ctx);
@@ -486,42 +632,207 @@ export default function speedometer(pi: ExtensionAPI): void {
 		}
 	};
 
+	const usageText =
+		"usage: /tps [N] | /tps all [N] | /tps agents [N] | /tps models [N] | /tps rounds [N] | /tps kinds [N] | /tps json [N] | /tps csv [N] | /tps export [N] [file] | /tps config | /tps reload | /tps clear | /tps clear all";
+	const parseCount = (value: string | undefined, fallback = 10): number | null => {
+		if (value === undefined || value === "") return fallback;
+		if (!/^\d+$/.test(value)) return null;
+		const n = Number.parseInt(value, 10);
+		return Number.isFinite(n) && n > 0 ? n : null;
+	};
+	const showBlock = (ctx: ExtensionContext, title: string, body: string, lang = ""): void => {
+		show(ctx, `**${title}**\n\n\`\`\`${lang}\n${body}\n\`\`\``);
+	};
+
 	pi.registerCommand("tps", {
-		description: "LLM speed history: /tps [N] | /tps config | /tps reload | /tps clear",
-		getArgumentCompletions: prefix =>
-			["config", "reload", "clear", "10", "50"]
+		description: "LLM speed history, reports, and settings",
+		getArgumentCompletions: (prefix: string) =>
+			[
+				"all",
+				"agents",
+				"config",
+				"csv",
+				"export",
+				"json",
+				"kinds",
+				"models",
+				"reload",
+				"rounds",
+				"clear",
+				"clear all",
+				"10",
+				"50",
+			]
 				.filter(s => s.startsWith(prefix))
 				.map(s => ({ value: s, label: s })),
-		handler: async (args, ctx) => {
+		handler: async (args: string, ctx: ExtensionContext) => {
 			try {
-				const arg = args.trim().toLowerCase();
-				if (arg === "clear") {
+				const raw = args.trim();
+				const parts = raw.split(/\s+/).filter(Boolean);
+				const head = (parts[0] ?? "").toLowerCase();
+				const second = parts[1];
+
+				if (head === "clear" && second === "all") {
 					history.clear();
+					rounds.clear();
+					hub.clearStats();
+					await clearPersisted();
+					ctx.ui.notify("omp-speedometer: current and persisted history cleared", "info");
+					return;
+				}
+				if (head === "clear") {
+					history.clear();
+					rounds.clear();
+					hub.clearStats();
 					ctx.ui.notify("omp-speedometer: history cleared", "info");
 					return;
 				}
-				if (arg === "reload") {
+				if (head === "reload") {
 					await reloadConfig(ctx);
 					if (lastCtx) requestRender(lastCtx, true);
 					ctx.ui.notify("omp-speedometer: settings reloaded", "info");
 					return;
 				}
-				if (arg === "config") {
-					const lines = Object.entries(cfg).map(([k, v]) => `${k.padEnd(16)} ${String(v)}`);
-					lines.push(`${"final estimator".padEnd(16)} ${estimators.finalName}`);
-					lines.push(`${"placement now".padEnd(16)} ${placementState}`);
-					lines.push(`${"settings from".padEnd(16)} ${settingsSource}`);
+				if (head === "config") {
+					const labels = [
+						...Object.keys(cfg),
+						"final estimator",
+						"placement now",
+						"settings from",
+						"history file",
+						"persisted",
+					];
+					const width = Math.max(...labels.map(s => s.length));
+					const lines = Object.entries(cfg).map(([k, v]) => `${k.padEnd(width)} ${String(v)}`);
+					lines.push(`${"final estimator".padEnd(width)} ${estimators.finalName}`);
+					lines.push(`${"placement now".padEnd(width)} ${placementState}`);
+					lines.push(`${"settings from".padEnd(width)} ${settingsSource}`);
+					lines.push(`${"history file".padEnd(width)} ${historyFile()}`);
+					lines.push(`${"persisted".padEnd(width)} ${cfg.persistHistory ? `${persisted.size} records` : "off"}`);
 					show(ctx, `**omp-speedometer settings**\n\n\`\`\`\n${lines.join("\n")}\n\`\`\``);
 					return;
 				}
-				const n = arg === "" ? 10 : Number.parseInt(arg, 10);
-				if (!Number.isFinite(n) || n <= 0) {
-					ctx.ui.notify("usage: /tps [N] | /tps config | /tps reload | /tps clear", "warning");
+
+				if (head === "all") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					if (!persistLoaded) await loadPersistedHistory();
+					const records = persisted.last(n);
+					const body = records.length === 0 ? formatReport(records) : `\`\`\`\n${formatReport(records)}\n\`\`\``;
+					show(ctx, `**omp-speedometer: last ${records.length} persisted response${records.length === 1 ? "" : "s"}**\n\n${body}`);
 					return;
 				}
-				const records = history.last(n);
-				const body = records.length === 0 ? formatReport(records) : `\`\`\`\n${formatReport(records)}\n\`\`\``;
-				show(ctx, `**omp-speedometer: last ${records.length} response${records.length === 1 ? "" : "s"}**\n\n${body}`);
+
+				if (head === "models") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = history.last(n);
+					showBlock(ctx, `omp-speedometer: model/provider groups in last ${records.length} response${records.length === 1 ? "" : "s"}`, formatModelReport(records));
+					return;
+				}
+
+				if (head === "rounds") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = rounds.last(n);
+					showBlock(ctx, `omp-speedometer: last ${records.length} round${records.length === 1 ? "" : "s"}`, formatRoundReport(records));
+					return;
+				}
+
+				if (head === "kinds") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = history.last(n);
+					show(ctx, `**omp-speedometer: stream kinds in last ${records.length} response${records.length === 1 ? "" : "s"}**\n\n${formatKindsReport(records)}`);
+					return;
+				}
+
+				if (head === "agents") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records: AgentHistoryRecord[] = hub.last(n);
+					showBlock(ctx, `omp-speedometer: last ${records.length} main/subagent response${records.length === 1 ? "" : "s"}`, formatAgentReport(records));
+					return;
+				}
+
+				if (head === "json") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = history.last(n);
+					showBlock(ctx, `omp-speedometer: JSON report for last ${records.length} response${records.length === 1 ? "" : "s"}`, formatJsonReport(records), "json");
+					return;
+				}
+
+				if (head === "csv") {
+					const n = parseCount(second, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = history.last(n);
+					showBlock(ctx, `omp-speedometer: CSV report for last ${records.length} response${records.length === 1 ? "" : "s"}`, formatCsvReport(records), "csv");
+					return;
+				}
+
+				if (head === "export") {
+					let n = 10;
+					let target = "omp-speedometer-report.json";
+					if (second !== undefined && /^\d+$/.test(second)) {
+						const parsed = parseCount(second, 10);
+						if (parsed === null) {
+							ctx.ui.notify(usageText, "warning");
+							return;
+						}
+						n = parsed;
+						const rest = parts.slice(2).join(" ");
+						if (rest) target = rest;
+					} else if (second !== undefined) {
+						target = parts.slice(1).join(" ");
+					}
+					const records = history.last(n);
+					const file = path.resolve(ctx.cwd, target);
+					try {
+						await fs.mkdir(path.dirname(file), { recursive: true });
+						await fs.writeFile(file, formatJsonReport(records), "utf8");
+						ctx.ui.notify(`omp-speedometer: wrote ${records.length} response${records.length === 1 ? "" : "s"} to ${file}`, "info");
+					} catch (err) {
+						log("/tps export", err);
+						ctx.ui.notify("omp-speedometer: export failed", "warning");
+					}
+					return;
+				}
+
+				if (head === "" || /^\d+$/.test(head)) {
+					const n = parseCount(head, 10);
+					if (n === null) {
+						ctx.ui.notify(usageText, "warning");
+						return;
+					}
+					const records = history.last(n);
+					const body = records.length === 0 ? formatReport(records) : `\`\`\`\n${formatReport(records)}\n\`\`\``;
+					show(ctx, `**omp-speedometer: last ${records.length} response${records.length === 1 ? "" : "s"}**\n\n${body}`);
+					return;
+				}
+
+				ctx.ui.notify(usageText, "warning");
 			} catch (err) {
 				log("/tps", err);
 			}

@@ -39,6 +39,28 @@ export interface SpeedConfig {
 	placement: "inline" | "row";
 	/** "auto" tries omp's native tokenizer for the final estimate; "chars" uses chars/4 everywhere. */
 	estimator: "auto" | "chars";
+	/** Show TTFT split for first visible text and live rates per stream kind. */
+	showKindBreakdown: boolean;
+	/** Show output token count and generation time in done views. */
+	showVolume: boolean;
+	/** Show prompt token total and cached share in done views. */
+	showPrompt: boolean;
+	/** Show process-wide main + subagent aggregate in the status bar. */
+	showAggregate: boolean;
+	/** Show request position within multi-request rounds. */
+	showRoundPosition: boolean;
+	/** No-delta duration that counts as stalled; 0 disables. */
+	stallMs: number;
+	/** TTFT above this is marked slow; 0 disables. */
+	ttftSlowMs: number;
+	/** Calibrate live chars/4 estimates against provider-reported output. */
+	calibrate: boolean;
+	/** Derive per-model/provider tier thresholds from recent history (min 5 samples). */
+	adaptiveTiers: boolean;
+	/** Persist finished responses in a JSONL file across sessions. */
+	persistHistory: boolean;
+	/** Responses kept in the persisted history view. */
+	persistHistorySize: number;
 }
 
 export const DEFAULT_CONFIG: Readonly<SpeedConfig> = Object.freeze({
@@ -57,6 +79,17 @@ export const DEFAULT_CONFIG: Readonly<SpeedConfig> = Object.freeze({
 	roundSummary: true,
 	placement: "inline",
 	estimator: "auto",
+	showKindBreakdown: true,
+	showVolume: true,
+	showPrompt: true,
+	showAggregate: true,
+	showRoundPosition: true,
+	stallMs: 3000,
+	ttftSlowMs: 5000,
+	calibrate: true,
+	adaptiveTiers: true,
+	persistHistory: true,
+	persistHistorySize: 1000,
 });
 
 function num(v: unknown, fallback: number, min: number, max: number): number {
@@ -96,7 +129,18 @@ export function normalizeConfig(raw: unknown): SpeedConfig {
 		refreshMs: num(r.refreshMs, d.refreshMs, 50, 5000),
 		historySize: Math.round(num(r.historySize, d.historySize, 1, 1000)),
 		roundSummary: bool(r.roundSummary, d.roundSummary),
-		placement: r.placement === "row" ? "row" : "inline",
+		placement: r.placement === "row" ? "row" : r.placement === "inline" ? "inline" : d.placement,
 		estimator: r.estimator === "chars" ? "chars" : "auto",
+		showKindBreakdown: bool(r.showKindBreakdown, d.showKindBreakdown),
+		showVolume: bool(r.showVolume, d.showVolume),
+		showPrompt: bool(r.showPrompt, d.showPrompt),
+		showAggregate: bool(r.showAggregate, d.showAggregate),
+		showRoundPosition: bool(r.showRoundPosition, d.showRoundPosition),
+		stallMs: num(r.stallMs, d.stallMs, 0, 600_000),
+		ttftSlowMs: num(r.ttftSlowMs, d.ttftSlowMs, 0, 600_000),
+		calibrate: bool(r.calibrate, d.calibrate),
+		adaptiveTiers: bool(r.adaptiveTiers, d.adaptiveTiers),
+		persistHistory: bool(r.persistHistory, d.persistHistory),
+		persistHistorySize: Math.round(num(r.persistHistorySize, d.persistHistorySize, 1, 100_000)),
 	};
 }

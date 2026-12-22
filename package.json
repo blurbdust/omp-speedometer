@@ -27,7 +27,18 @@
 			"historySize": { "type": "number", "default": 50, "min": 1, "max": 1000, "description": "Responses kept for /tps" },
 			"roundSummary": { "type": "boolean", "default": true, "description": "When a multi-request round (one prompt, a tool loop) ends, show its averages (⌀)" },
 			"placement": { "type": "enum", "values": ["inline", "row"], "default": "inline", "description": "inline: inside the status bar after the $ cost (runtime-only status-line override); row: own row under the status bar" },
-			"estimator": { "type": "enum", "values": ["auto", "chars"], "default": "auto", "description": "auto: omp's tokenizer for the final fallback estimate when loadable; chars: chars/4 everywhere" }
+			"estimator": { "type": "enum", "values": ["auto", "chars"], "default": "auto", "description": "auto: omp's tokenizer for the final fallback estimate when loadable; chars: chars/4 everywhere" },
+			"showKindBreakdown": { "type": "boolean", "default": true, "description": "Show TTFT split for first visible text and live rates per stream kind" },
+			"showVolume": { "type": "boolean", "default": true, "description": "Show output token count and generation time in done views" },
+			"showPrompt": { "type": "boolean", "default": true, "description": "Show prompt token total and cached share in done views" },
+			"showAggregate": { "type": "boolean", "default": true, "description": "Show process-wide main + subagent aggregate in the status bar" },
+			"showRoundPosition": { "type": "boolean", "default": true, "description": "Show request position within multi-request rounds" },
+			"stallMs": { "type": "number", "default": 3000, "min": 0, "max": 600000, "description": "No-delta duration that counts as stalled; 0 disables" },
+			"ttftSlowMs": { "type": "number", "default": 5000, "min": 0, "max": 600000, "description": "TTFT above this is marked slow; 0 disables" },
+			"calibrate": { "type": "boolean", "default": true, "description": "Calibrate live chars/4 estimates against provider-reported output" },
+			"adaptiveTiers": { "type": "boolean", "default": true, "description": "Derive per-model/provider tier thresholds from recent history (min 5 samples)" },
+			"persistHistory": { "type": "boolean", "default": true, "description": "Persist finished responses in a JSONL file across sessions" },
+			"persistHistorySize": { "type": "number", "default": 1000, "min": 1, "max": 100000, "description": "Responses kept in the persisted history view" }
 		}
 	}
 }
