@@ -84,14 +84,21 @@ export async function applyInlinePlacement(scope: unknown): Promise<string> {
 	const presetName = String(preset.get(scope) ?? "default");
 	let presetDef: PresetDef = FALLBACK_DEFAULT_PRESET;
 	if (presetName !== "custom") {
+		// Internal module (moved out of pi-tui in omp 19.8). Never import any old pi-tui subpath:
+		// omp refuses to load the whole extension if one is named, even in a guarded import.
+		let loaded = false;
 		try {
-			const presets = (await import("@oh-my-pi/pi-tui/status-line/presets")) as {
+			const presets = (await import("@oh-my-pi/pi-coding-agent/modes/view-model/status-line/presets")) as {
 				getPreset?: (name: string) => PresetDef;
 			};
-			if (typeof presets.getPreset === "function") presetDef = presets.getPreset(presetName);
+			if (typeof presets.getPreset === "function") {
+				presetDef = presets.getPreset(presetName);
+				loaded = true;
+			}
 		} catch {
-			if (presetName !== "default") return `preset "${presetName}" unknown to fallback`;
+			// fall back to the built-in copy of the default preset
 		}
+		if (!loaded && presetName !== "default") return `preset "${presetName}" unknown to fallback`;
 	}
 	const layout = computeInlineLayout(
 		{
